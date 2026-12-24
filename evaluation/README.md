@@ -1,0 +1,117 @@
+# OfferBuddy 独立评测补充
+
+关系：新增独立评测模块；不替换任何线上功能。当前主线仍为 `feat/retrieval-replay` 的已验证服务，此目录在 `feat/local-evaluation` worktree 中独立开发。应用源码、接口、模型配置和生产部署文件均不修改。
+
+## 问题与证据
+
+原项目具备图检索、种子解析、重排、TG 和来源事件，却没有配套的相关题标注集、向量检索基线和跨会话复用评测。此前只有两个项目的功能验收，不能得出普遍的召回提升与复用率。
+
+本模块补充可冻结的数据、真正的向量基线、匿名标注包、模型辅助标注与人工复核入口，以及调用原有状态机的 TG 受控会话。状态是“实现与小样本链路验证”，不是“已经证明更优”。
+
+| 内容 | 已补充机制 | 采用/否定条件 |
+|---|---|---|
+| 检索材料 | 24 个独立虚拟项目、12 个家族、每项目 3 个焦点，共 72 查询；8 项目开发、16 项目测试，家族不交叉 | 项目内容与查询在检索前冻结；测试集不参与调参；同项目变体不能当独立简历 |
+| 向量基线 | 固定版本 `Xenova/bge-small-zh-v1.5` int8 ONNX；CLS+L2、精确余弦；只编码题面，查询为项目文本+同一 focus | 不读取图标签、关系或标注；模型 revision、文件 SHA-256、实际语料散列写入 manifest |
+| 图路径 | 原 `GraphRetrievalRuntime`，原模型种子解析、双路召回与 LLM 重排；固定 seed、相同 Java 岗位边界、无目标企业 | 与纯向量的比较是两条完整路径，不把收益单独归因于 BFS；额外图结构与模型成本必须披露；规则兜底与失败不混入主比较 |
+| 标注 | 两路各 Top-20 的并集加 10 条随机题，打乱候选 ID；不提供来源、排名、路径；grade 0/1/2 和理由 | 标注缺项、重复或无效时拒绝计分；模型标注不等于人工金标；人工复核必须逐行确认 |
+| TG 样本 | 12 场历史积累+24 场测试，每场一个主问与预先写好的回答；调用原 `handle_answer`，保留当前新链与历史链竞争 | 只计原引擎实际 applied 且来源指向预先存在并展示的历史 TG ID；当前生成别名即使内容相同也不算历史采用 |
+
+需要的新增依赖只有下载的评测模型文件。`numpy/onnxruntime/tokenizers` 已在本机后端镜像中；不改 `backend/requirements.txt`。所有模型调用使用当前隔离副本账号设置，用量记入已有 `LLMUsage`；不导出凭据。
+
+## 数据边界与指标
+
+题库原发布有 23,013 道题目。本轮固定 Java 后端岗位，再按与运行层一致的内容规则去重，预跑实际共同语料为 **7,080 题**。两路检索都在相同岗位边界内；不把 23,013 写成这次向量索引的实际题数。
+
+相关性范围由项目职责预先编写，图关系不参与 ground truth。打分时优先检查是否贴合业务约束与明确技术机制，不能因为题目提到 Redis 就一律算直接相关。
+
+首版标注只覆盖候选池，因此输出：
+
+- `precision@5/10`：Top-K 中 grade=2 的数量/K；缺少 K 条不会缩小分母。
+- `pooled_recall@5/10`：Top-K 中 grade=2 数量/整个已标注候选池中 grade=2 数量。
+- `pooled_ndcg@5/10`：gain=2^grade-1，理想排序基于同一已标注候选池。
+
+**以上 pooled recall 不能叫全题库 Recall@K。** 获得后者需要针对每个查询建立足够完整的、独立核查的相关题集合。这里没有用图关系制造“完整金标”。完整召回评测、更多方法的深池扩展及人工标签需要另行完成。分数按项目先平均，再跨项目平均，不把同项目 3 个查询当 3 份独立简历。
+
+自动标注结果固定标记 `model_assisted_unreviewed_provisional`。当前种子解析、重排和自动标注沿用同一服务商模型，存在裁判偏好，不能伪装成独立模型或人工标注。`review.py` 导出不带检索方法的 CSV，实际人工逐行复核后填写 `reviewed=yes`，提供 reviewer/notes 才可导入为人工复核标签；不能由脚本自动将这些列改为通过。
+
+TG 计分口径为：
+
+```text
+历史实际复用率 = 实际采用历史 TG ID 的追问轮数 / 全部实际采用的追问轮数
+```
+
+分母不包括没有发生追问的主问，同时报告测试会话数和实际追问数。分母为 0 返回 null。按 `same_project`、`transfer_project` 分层报告；同项目与相邻业务迁移不能混称未见领域泛化。历史期生成的候选允许尚未命中，保留原系统的冷启动行为，但会在 manifest 明确说明；不能把它们全称为已验证高质量经验。
+
+历史积累先于全部测试。每场测试使用冻结历史文件的独立副本，测试间不学习；当前链先后生成边界和传入状态完整保存。仅展示旧节点、模型建议但被引擎拒绝的追问、当前生成节点均不计复用。来源是模型自报加引擎校验，仍需对照保存的状态与实际问题复核语义归因。
+
+这是一主问的受控决策评测，不是完整面试，更不是用户真人面试。它也没有证明减少生成成本：当前生成链仍被执行，若要评价成本需另设不生成当前链的实验，不能从复用率直接推出降本。
+
+## 当前电脑运行
+
+依赖已运行的 `offerbuddy-extension-backend` 隔离服务和原有本地镜像；不停止原服务、不使用 live TG。输出仅在该 worktree 忽略的 `output/`。用量会记在隔离副本的账号 2；它仍会通过用户的真实服务商消耗 API Token。
+
+```powershell
+Set-Location C:\Users\zqs\Documents\ChatGPT\agent\OfferBuddy-evaluation
+
+# 不调用模型的契约测试。
+.\evaluation\run-local.ps1 -Task test
+
+# 冻结样本。目标存在会报错，避免覆盖已有数据。
+.\evaluation\run-local.ps1 -Task prepare
+
+# 若本地已有下载模型，跳过此步。使用当前网络设置即可。
+.\evaluation\download-model.ps1 -Destination .\output\bge-small-zh
+
+# 只跑开发集 1 查询，先验证链路。
+.\evaluation\run-local.ps1 -Task retrieval-pilot
+.\evaluation\run-local.ps1 -Task annotate-pilot
+.\evaluation\run-local.ps1 -Task score-pilot
+.\evaluation\run-local.ps1 -Task export-pilot
+
+# 全部 48 条测试查询。与模型标注、人工复核分别执行。
+.\evaluation\run-local.ps1 -Task retrieval-test
+
+# 先用 cache 家族做 1 历史+2 测试会话；全量为 12+24。
+.\evaluation\run-local.ps1 -Task tg-pilot
+.\evaluation\run-local.ps1 -Task tg-full
+```
+
+固定输出目录已存在时，脚本会拒绝覆盖。显式重跑应使用命令行模块的 `--out` 指定新目录，保留首次失败记录；不删除失败文件后伪装首次成功。下列原生入口适用于已经配置 `PYTHONPATH` 包含 backend、且依赖与密钥配置可用的环境；本机推荐用上述 Docker 包装脚本。
+
+```text
+python -m evaluation.prepare --out 新目录
+python -m evaluation.retrieval run --prepared 样本目录 --model 模型目录 --out 运行目录 --user-id 2 --split test
+python -m evaluation.retrieval annotate --run 运行目录 --out 模型标注目录 --user-id 2
+python -m evaluation.review export --run 运行目录 --labels 模型标注目录 --out 匿名复核.csv
+python -m evaluation.review import --run 运行目录 --csv 已复核.csv --out 人工复核目录 --reviewer 实际复核者 --notes 实际复核说明
+python -m evaluation.scoring --run 运行目录 --labels 人工复核目录 --out 新结果.json
+python -m evaluation.tg --prepared 样本目录 --out TG新目录 --user-id 2
+```
+
+## 验证与回退
+
+契约测试覆盖项目分组不泄漏、历史先于测试、文件不覆盖、指标分母、缺标注拒绝计分、自动标签状态、展示不计复用及当前节点排除。向量预跑确认真实模型加载与索引、两路候选及匿名标注包，不用 fake 向量证明基线可用。完整基准的数值结论需以完整运行及标签状态为准。
+
+回退只需停止评测容器并保留结果；没有改动应用主流程，因此无需切换线上算法或删除历史 TG。此分支新增文件均位于 `evaluation/`，不改历史扩展分支。
+
+## 本轮实际预跑记录
+
+样本已冻结到 `output/prepared-v1/`：24 项目/72 查询，8 开发项目与 16 测试项目；TG 为 12 历史积累+24 后续测试的输入材料。**准备了输入不等于已运行全部样本**。
+
+本轮只执行开发集 1 条查询验证链路，不查看全量测试结果来调方法：
+
+- `output/retrieval-dev-pilot-v1/`：共同语料 7,080 题，真实 BGE int8 索引 7,080×512；索引构建约 12.88 秒。图路径实际种子解析、LLM 重排成功，保留 20 题；向量路径也返回 20 题。
+- `output/labels-dev-pilot-v1/`：两路并集加随机负例共 50 候选，模型辅助标注 50/50、错误 0。没有冒称人工复核或完整语料金标。
+- `output/review-dev-pilot-v1.csv`：不含检索来源与排名的逐条复核表，`reviewed` 留空。
+- `output/score-dev-pilot-v2.json`：通过冻结查询与候选散列校验后计分，状态为 `model_assisted_unreviewed_provisional`。只有一条开发查询，不用于正式提升百分比。
+
+TG 的 `output/tg-cache-pilot-v1/`、`v2/` 均在首轮种子解析时发生 `APIConnectionError`，未生成有效会话，失败容器日志保留。第三次明确重跑 `output/tg-cache-pilot-v3/` 完成：
+
+- 历史积累 1 场，生成 6 节点、实际触发 1 次；历史期当前生成追问不算历史复用。
+- 同项目后续测试 1 场，实际追问 1 次，采用历史 TG ID 1 次。
+- 同家族另一个项目测试 1 场，实际追问 1 次，采用当前链，历史 TG ID 0 次。
+- 算术汇总是 1/2=50%，但这只是 **2 场、一主问的受控预跑**，不能写成系统稳定历史复用率。测试之间不累计学习，不通过挑选最好重试提高指标。前两次失败和第三次成功均保留。
+
+评测契约测试 8 项通过。最终实现对 TG 未完成运行增加 `failure.json` 标记；原先两个失败目录发生在增加此标记之前，因此以容器退出码和日志为证，不事后改写它们。
+
+接下来若要形成简历可引用结果：完整运行冻结测试查询及其标签复核；完整执行 TG 12+24 样本，报告同项目与迁移项目分层、失败情况和分母。若坚持“全题库 Recall@K”，仍须补完整相关题判断，不能把当前 pooled recall 改名。
