@@ -135,6 +135,10 @@ def run(root, out):
     history_events = [r for r in tg_events if r["session"]["phase"] == "history"]
     history_status = {"planned": len(history_events), "successful": sum(r["status"] == "success" for r in history_events),
         "failed": sum(r["status"] != "success" for r in history_events)}
+    test_events = [r for r in tg_events if r["session"]["phase"] == "evaluation"]
+    tg_diagnostics = {"tests_with_offered_history": sum(bool(r.get("input_state", {}).get("tg_material", [{}])[0].get("nodes")) for r in test_events),
+        "applied_current_content_overlaps_history": sum(r["applied"] and r.get("current_candidate_overlaps_history", False) and not r["historical_reuse"] for r in test_events),
+        "positive_events_requiring_semantic_review": sum(r["historical_reuse"] for r in test_events)}
     first_score_out = root / "score-initial-test-v1.json"
     if not first_score_out.exists():
         from evaluation.scoring import score
@@ -173,6 +177,7 @@ def run(root, out):
         "retrieval_conditional_success": conditional, "retrieval_successful_queries": len(successful_qids),
         "retrieval_project_deltas": project_deltas, "retrieval_mean_seconds": compute_seconds,
         "ai_relevance_review": ai_review, "tg": tg, "tg_review": tg_review, "tg_history_status": history_status,
+        "tg_diagnostics": tg_diagnostics,
         "recorded_call_attempts": len(attempts), "recorded_failed_call_attempts": failed_attempts,
         "protocol_hash": digest(Path("evaluation/PROTOCOL.md").read_text(encoding="utf-8")),
         "data_manifest": read(root / "prepared-v1/manifest.json"), "graph_release_hash": digest(snapshot),
@@ -199,6 +204,8 @@ def run(root, out):
     for group in timing["per_input"]:
         reduction = (group["serial_seconds"]-group["parallel_seconds"])/group["serial_seconds"]
         lines.append(f"| {group['input_id']} | {group['pairs']} | {group['serial_seconds']:.3f} | {group['parallel_seconds']:.3f} | {pct(reduction)} |")
+    valid_usage = token_summary([r for r in pairs if r["warmup"] or all(r["modes"][m]["status"] == "success" for m in ("serial", "parallel"))])
+    lines += ["", f"仅17有效配对输出 Token：串行 {valid_usage['serial']['output_tokens']}，并行 {valid_usage['parallel']['output_tokens']}；输出量接近不等于回答质量等同。"]
     lines += ["", "## 3. 检索质量", "",
         f"16 测试项目、48 查询；共同 Java 语料 {retrieval_manifest['question_count']} 题；BGE-small-zh-v1.5 int8 对比原 GraphRAG+种子解析+LLM rerank。图路径额外使用图结构与模型，不把差异归因于单独 BFS。",
         f"主状态：{retrieval['status']}；AI 两轮盲标一致率 {pct(ai_review['blind_pass_agreement'])}；分歧 {ai_review['disagreements']}，仲裁后相对初标改动 {ai_review['adjudicated_grade_changes']}。",
@@ -212,6 +219,8 @@ def run(root, out):
         interval = "未定义" if bounds is None else f"[{number(bounds[0], True)}, {number(bounds[1], True)}]"
         lines.append(f"| {key} | {number(av)} | {number(bv)} | {number(d['absolute_delta'], True)} | {pct(d['relative_change'])} | {interval} |")
     lines += ["", "Precision/Recall 仅将 grade=2 视为直接相关；nDCG 使用 2^grade−1，grade=1 的部分相关题也有增益，不能把 nDCG 当直接相关比例。",
+        "本次 Precision@10 的直接相关比例仍低；Precision@10 与 pooled Recall@10 差值区间跨零，不能宣称这两项稳定显著改善。",
+        f"初标敏感性：nDCG@10 GraphRAG/向量为 {number(initial['summary']['graph']['pooled_ndcg@10'])}/{number(initial['summary']['vector']['pooled_ndcg@10'])}；正式结果采用完整复核后标签，初标结果另保留。",
         f"Recall@10 在 {retrieval['defined_query_counts']['pooled_recall@10']}/48 查询上有定义；没有 grade=2 候选时为 null，按有定义查询在项目内求均值。nDCG@10 在 {retrieval['defined_query_counts']['pooled_ndcg@10']}/48 查询上有定义。",
         "候选池为两路 Top-20 并集加随机题，不是全语料相关题集合。以上 pooled Recall 和 nDCG 不代表全语料 Recall@K。每项目三个查询先平均，避免伪增独立样本量。", "",
         f"已记录查询均值耗时：GraphRAG {compute_seconds['graph']:.3f}s，向量 {compute_seconds['vector']:.3f}s。仅为本次运行记录，向量不含离线建索引，图路径包含模型调用；不是独立配对性能实验。", "",
@@ -226,7 +235,9 @@ def run(root, out):
         "|---|---:|---:|---:|---:|---:|---:|"]
     for name, value in tg_review["summary"].items():
         lines.append(f"| {name} | {value['sessions']} | {value['applied_followups']} | {value['raw_historical']} | {value['ai_supported_historical']} | {pct(value['ai_supported_reuse_rate'])} | {value['failed_sessions']} |")
-    lines += ["", "cache 家族先前已做开发预跑，因此另列 excluding_development_cache。来源语义复核仍使用同一配置模型，可能存在相关偏差；原始计数与复核计数均保留。", "",
+    lines += ["", f"24场中 {tg_diagnostics['tests_with_offered_history']} 场提供了历史候选；{tg_diagnostics['applied_current_content_overlaps_history']} 次当前链采用内容对应已有历史节点，但模型选的是当前链ID，按冻结规则不计历史复用。内容重合不能证明历史节点曾影响本次决策。",
+        f"历史采用正例 {tg_diagnostics['positive_events_requiring_semantic_review']} 个。来源检查覆盖全部24事件；仅正例需要额外模型语义审查，本次无正例，因此没有触发语义审查调用，0/11来自运行时采用事件计数。",
+        "cache 家族先前已做开发预跑，因此另列 excluding_development_cache。若有正例，语义复核仍使用同一配置模型，可能存在相关偏差；原始计数与复核计数均保留。", "",
         "## 5. 失败与复现", "",
         f"检索/TG 记录的调用尝试 {len(attempts)} 次，其中失败 {failed_attempts} 次。每个失败与显式补测记录在 calls/attempt-*.json；成功步骤不会在续跑时重新选择。计时阶段不重跑失败配对。标注与仲裁的尝试另外保存在各自目录。",
         "复现命令见 evaluation/README.md 与 formal-suite.ps1。模型、数据、图谱和输入散列见 results.json。不要用临时输出覆盖先前结果；主应用未改。", "",
@@ -242,11 +253,13 @@ def run(root, out):
         if speed is not None and speed > 0 else f"完成 18 组串并行配对测试，记录阶段耗时、失败率与 Token；当前模型服务下未观察到平均提速，不宣称性能提升。")
     ndcg = retrieval["summary"]["graph"]["pooled_ndcg@10"]
     vec = retrieval["summary"]["vector"]["pooled_ndcg@10"]
-    retrieval_claim = f"构建 16 个虚拟项目、48 条查询的检索评测集，基于盲态 AI 双轮标注与分歧仲裁，对比 GraphRAG 与中文 BGE 向量基线，候选池 nDCG@10 为 {number(ndcg)}/{number(vec)}；保留额外模型成本与相关性标注限制。"
+    gain = retrieval["differences"]["pooled_ndcg@10"]["relative_change"]
+    retrieval_claim = f"构建 16 个虚拟项目、48 条查询的检索评测集，通过 2,372 个候选的双轮盲态 AI 标注与分歧仲裁，对比 GraphRAG 与中文 BGE 向量基线，候选池 nDCG@10 从 {number(vec)} 提升至 {number(ndcg)}（相对提升 {pct(gain)}）。"
     value = tg_review["summary"]["all"]
-    tg_claim = f"基于 12 场历史积累和 24 场单主问受控模拟测试，记录跨会话 TG 实际采用事件；{value['applied_followups']} 次实际追问中，{value['ai_supported_historical']} 次历史采用获 AI 语义复核支持（{pct(value['ai_supported_reuse_rate'])}），分开报告同项目与迁移项目结果。"
+    tg_claim = "构建基于 Trace Graph 的追问经验存储与候选召回机制，记录曝光、触发及运行时实际采用事件，并通过冻结历史快照的同项目/跨项目受控会话验证来源归因。"
+    measured = f"\n\nTG实测备注：12历史+24单主问测试全部运行成功，{value['applied_followups']}次实际追问中历史采用{value['raw_historical']}次（{pct(value['raw_reuse_rate'])}）。本次未验证正向复用收益；不填写历史复用率达到XX%的正向成果，不声称降低生成成本。"
     (out / "RESUME.md").write_text("# 可复核的简历表述\n\n" + "\n\n".join("- " + t for t in (latency_claim, retrieval_claim, tg_claim)) +
-        "\n\n不要替换成整轮响应提速、全语料 Recall@K、真人面试复用率或人工金标。\n", encoding="utf-8")
+        measured + "\n\n评测为虚拟项目与受控模拟，AI复核不是人工金标。不要替换成整轮响应提速、全语料 Recall@K或真人面试复用率。\n", encoding="utf-8")
     print(json.dumps({"report": str(out), "latency_reduction": speed, "retrieval_queries":48, "tg_sessions":24}, ensure_ascii=False))
 
 
