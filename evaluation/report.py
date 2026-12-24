@@ -1,0 +1,141 @@
+"""Derive a reviewable report and scoped resume text from completed artifacts."""
+import argparse
+import json
+import platform
+import random
+from pathlib import Path
+from statistics import mean
+
+from evaluation.common import digest, read, write_new
+
+
+def pct(value):
+    return "未定义" if value is None else f"{100*value:.2f}%"
+
+
+def token_summary(records):
+    result = {}
+    for mode in ("serial", "parallel"):
+        measured = [r["modes"][mode] for r in records if not r["warmup"]]
+        usages = [u for r in measured for u in r["usage"]]
+        result[mode] = {"attempts": len(measured), "failures": sum(r["status"] != "success" for r in measured),
+            "input_tokens": sum(u["input_tokens"] for u in usages), "output_tokens": sum(u["output_tokens"] for u in usages),
+            "measured_usage_calls": len(usages), "mean_response_chars": mean(sum(r.get("response_chars", [])) for r in measured)}
+    return result
+
+
+def run(root, out):
+    root, out = Path(root), Path(out)
+    if out.exists():
+        raise FileExistsError("Reports do not overwrite previous results")
+    timing = read(root / "latency-analysis-v2.json")
+    timing_manifest = read(root / "latency-run-v1/manifest.json")
+    pairs = [read(p) for p in (root / "latency-run-v1/pairs").glob("*.json")]
+    if timing["planned_pairs"] != 18 or len(pairs) != 19:
+        raise ValueError("Timing schedule incomplete")
+    source = root / "retrieval-test-v1"
+    retrieval_manifest = read(source / "manifest.json")
+    queries = read(source / "queries.json")
+    if len(queries) != 48 or len({q["project_id"] for q in queries}) != 16 or any(q["split"] != "test" for q in queries):
+        raise ValueError("Formal retrieval set incomplete or wrong split")
+    retrieval = read(root / "score-test-v1.json")
+    ai_review = read(root / "ai-reviewed-test-v1/summary.json")
+    if retrieval["queries"] != 48 or ai_review["queries"] != 48:
+        raise ValueError("Labels/review incomplete")
+    tg = read(root / "tg-full-v1/summary.json")
+    tg_review = read(root / "tg-reviewed-v1/summary.json")
+    tg_events = [read(p) for p in (root / "tg-full-v1/events").glob("*.json")]
+    if len(tg_events) != 36 or sum(r["session"]["phase"] == "history" for r in tg_events) != 12:
+        raise ValueError("TG history/evaluation schedule incomplete")
+    first_score_out = root / "score-initial-test-v1.json"
+    if not first_score_out.exists():
+        from evaluation.scoring import score
+        score(source, root / "labels-test-v1", first_score_out)
+    initial = read(first_score_out)
+    call_roots = [source / "calls", root / "tg-full-v1/calls"]
+    attempts = [read(p) for directory in call_roots for p in directory.glob("*/attempt-*.json")]
+    failed_attempts = sum(r["status"] != "success" for r in attempts)
+    snapshot = read(source / "graph_release.json")
+    ai_by_query = [read(root / "ai-reviewed-test-v1" / f'{q["query_id"]}.json') for q in queries]
+    successful_qids = set(queries[i]["query_id"] for i in range(len(queries))) - set(retrieval["failed_graph_queries"])
+    conditional = {}
+    for method in ("graph", "vector"):
+        conditional[method] = {}
+        for key in retrieval["summary"][method]:
+            values = []
+            for project_id in sorted({q["project_id"] for q in queries}):
+                rows = [r[key] for r in retrieval["per_query"] if r["method"] == method and r["project_id"] == project_id
+                    and r["query_id"] in successful_qids and r[key] is not None]
+                if rows:
+                    values.append(mean(rows))
+            conditional[method][key] = mean(values) if values else None
+    result = {"environment": {"python": platform.python_version(), "platform": platform.platform(), "machine": platform.machine()},
+        "timing": timing, "timing_usage": token_summary(pairs), "timing_model": timing_manifest["model"],
+        "retrieval": retrieval, "retrieval_initial": initial["summary"],
+        "retrieval_conditional_success": conditional, "retrieval_successful_queries": len(successful_qids),
+        "ai_relevance_review": ai_review, "tg": tg, "tg_review": tg_review,
+        "recorded_call_attempts": len(attempts), "recorded_failed_call_attempts": failed_attempts,
+        "protocol_hash": digest(Path("evaluation/PROTOCOL.md").read_text(encoding="utf-8")),
+        "data_manifest": read(root / "prepared-v1/manifest.json"), "graph_release_hash": digest(snapshot),
+        "vector_manifest": retrieval_manifest["vector_model"], "human_reviewed": False,
+        "source_paths": {"timing": str(root / "latency-run-v1"), "retrieval": str(source), "tg": str(root / "tg-full-v1")}}
+    write_new(out / "results.json", result)
+    model = timing_manifest["model"]
+    a, b = timing["serial_mean_seconds"], timing["parallel_mean_seconds"]
+    ci = timing["input_cluster_bootstrap_95"]
+    lines = ["# OfferBuddy 本地正式评测报告", "",
+        "本报告对应冻结的 PROTOCOL.md v2，所有项目/回答为虚拟练习或受控模拟材料，相关性与来源复核由 AI 完成，不是人类金标或真实用户研究。", "",
+        "## 1. 开发样本复核", "",
+        "检查首次开发查询 50 候选，修订 4 个等级，统一同义题、替代方案与陈述片段规则。首次标签和分数保留。正式测试前冻结协议，没有根据正式结果修改检索方法。", "",
+        "## 2. 串并行阶段耗时", "",
+        f"模型：{model}；6 组来自既有两场练习的固定项目问答，每组 3 次配对，AB/BA 交替，另有预热不计入。18 组中有效 {timing['valid_pairs']}、失败 {timing['failed_pairs']}。",
+        f"串行均值 {a:.3f}s，并行均值 {b:.3f}s；耗时降低 {pct(timing['reduction_fraction'])}，按输入分组 bootstrap 95% 区间 [{pct(ci[0])}, {pct(ci[1])}]。",
+        f"串行中位数 {timing['serial_median_seconds']:.3f}s，并行中位数 {timing['parallel_median_seconds']:.3f}s。",
+        "仅指追问决策与评分阶段，不包括备题、后续问题生成、报告和持久化；供应商负载和随机输出长度不可完全控制。", "",
+        "| 路径 | 输入 Token | 输出 Token | 失败次数 |", "|---|---:|---:|---:|"]
+    for mode, value in result["timing_usage"].items():
+        lines.append(f"| {mode} | {value['input_tokens']} | {value['output_tokens']} | {value['failures']} |")
+    lines += ["", "## 3. 检索质量", "",
+        f"16 测试项目、48 查询；共同 Java 语料 {retrieval_manifest['question_count']} 题；BGE-small-zh-v1.5 int8 对比原 GraphRAG+种子解析+LLM rerank。图路径额外使用图结构与模型，不把差异归因于单独 BFS。",
+        f"主状态：{retrieval['status']}；AI 两轮盲标一致率 {pct(ai_review['blind_pass_agreement'])}；分歧 {ai_review['disagreements']}，仲裁后相对初标改动 {ai_review['adjudicated_grade_changes']}。",
+        f"图检索或重排失败查询数 {len(retrieval['failed_graph_queries'])}/48；整体指标把这些查询按空结果计分，成功部分查询数 {len(successful_qids)}，条件指标保存在 results.json。", "",
+        "| 指标（按项目宏平均） | GraphRAG | 向量 | 绝对差 | 相对变化 | 95% 差值区间 |",
+        "|---|---:|---:|---:|---:|---|"]
+    for key in retrieval["summary"]["graph"]:
+        av, bv = retrieval["summary"]["graph"][key], retrieval["summary"]["vector"][key]
+        d = retrieval["differences"][key]
+        bounds = d["project_cluster_bootstrap_95_delta"]
+        lines.append(f"| {key} | {av:.4f} | {bv:.4f} | {d['absolute_delta']:+.4f} | {pct(d['relative_change'])} | [{bounds[0]:+.4f}, {bounds[1]:+.4f}] |")
+    lines += ["", "候选池为两路 Top-20 并集加随机题，不是全语料相关题集合。以上 pooled Recall 和 nDCG 不代表全语料 Recall@K。每项目三个查询先平均，避免伪增独立样本量。", "",
+        "## 4. 历史追问实际复用", "",
+        "12 历史积累+24 后续测试，每场一主问、预先固定回答；每个测试使用冻结历史副本，当前新链继续竞争。只计已存在且被提供的 TG ID 被原引擎实际 applied 的追问；不能推导减少链生成成本。", "",
+        "| 分层 | 会话 | 实际追问 | 原始历史采用 | AI复核支持 | AI复核复用率 | 失败 |",
+        "|---|---:|---:|---:|---:|---:|---:|"]
+    for name, value in tg_review["summary"].items():
+        lines.append(f"| {name} | {value['sessions']} | {value['applied_followups']} | {value['raw_historical']} | {value['ai_supported_historical']} | {pct(value['ai_supported_reuse_rate'])} | {value['failed_sessions']} |")
+    lines += ["", "cache 家族先前已做开发预跑，因此另列 excluding_development_cache。来源语义复核仍使用同一配置模型，可能存在相关偏差；原始计数与复核计数均保留。", "",
+        "## 5. 失败与复现", "",
+        f"检索/TG 记录的调用尝试 {len(attempts)} 次，其中失败 {failed_attempts} 次。每个失败与显式补测记录在 calls/attempt-*.json；成功步骤不会在续跑时重新选择。计时阶段不重跑失败配对。标注与仲裁的尝试另外保存在各自目录。",
+        "复现命令见 evaluation/README.md 与 formal-suite.ps1。模型、数据、图谱和输入散列见 results.json。不要用临时输出覆盖先前结果；主应用未改。", ""]
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "REPORT.md").write_text("\n".join(lines), encoding="utf-8")
+    # Scope is part of each resume claim, never relegated to an invisible footnote.
+    speed = timing["reduction_fraction"]
+    latency_claim = (f"在 6 组固定项目问答、18 组串并行配对测试的 {timing['valid_pairs']} 组有效配对中，将追问决策与评分阶段平均耗时从 {a:.2f}s 降至 {b:.2f}s（降低 {pct(speed)}），另记录 {timing['failed_pairs']} 组失败及 Token。"
+        if speed is not None and speed > 0 else f"完成 18 组串并行配对测试，记录阶段耗时、失败率与 Token；当前模型服务下未观察到平均提速，不宣称性能提升。")
+    ndcg = retrieval["summary"]["graph"]["pooled_ndcg@10"]
+    vec = retrieval["summary"]["vector"]["pooled_ndcg@10"]
+    retrieval_claim = f"构建 16 个虚拟项目、48 条查询的检索评测集，基于盲态 AI 双轮标注与分歧仲裁，对比 GraphRAG 与中文 BGE 向量基线，候选池 nDCG@10 为 {ndcg:.3f}/{vec:.3f}；保留额外模型成本与相关性标注限制。"
+    value = tg_review["summary"]["all"]
+    tg_claim = f"基于 12 场历史积累和 24 场单主问受控模拟测试，记录跨会话 TG 实际采用事件；{value['applied_followups']} 次实际追问中，{value['ai_supported_historical']} 次历史采用获 AI 语义复核支持（{pct(value['ai_supported_reuse_rate'])}），分开报告同项目与迁移项目结果。"
+    (out / "RESUME.md").write_text("# 可复核的简历表述\n\n" + "\n\n".join("- " + t for t in (latency_claim, retrieval_claim, tg_claim)) +
+        "\n\n不要替换成整轮响应提速、全语料 Recall@K、真人面试复用率或人工金标。\n", encoding="utf-8")
+    print(json.dumps({"report": str(out), "latency_reduction": speed, "retrieval_queries":48, "tg_sessions":24}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    run(args.root, args.out)

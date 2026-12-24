@@ -11,6 +11,61 @@ from evaluation.tg import outcome
 
 
 class EvaluationContracts(unittest.TestCase):
+    def test_latency_pairs_exclude_failed_and_warmup(self):
+        from evaluation.latency import paired_summary
+        good = {"pair_id": "good", "input_id": "a", "modes": {"serial": {"status": "success", "seconds": 10},
+            "parallel": {"status": "success", "seconds": 6}}}
+        bad = {"pair_id": "bad", "input_id": "b", "modes": {"serial": {"status": "failed", "seconds": 90},
+            "parallel": {"status": "success", "seconds": 5}}}
+        summary = paired_summary([good, bad, {**good, "warmup": True}])
+        self.assertEqual(summary["planned_pairs"], 2)
+        self.assertEqual(summary["valid_pairs"], 1)
+        self.assertEqual(summary["failed_pairs"], 1)
+        self.assertAlmostEqual(summary["reduction_fraction"], .4)
+
+    def test_recorded_model_retries_keep_failure_and_replay_success(self):
+        from evaluation.recorded_model import RecordedModel
+        class Fake:
+            provider, model = "test", "fixture"
+            calls = 0
+            def chat_json(self, system, user):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ConnectionError("test-only")
+                return {"result": "recorded"}
+        with tempfile.TemporaryDirectory() as temp:
+            fake = Fake()
+            adapter = RecordedModel(fake, temp)
+            self.assertEqual(adapter.chat_json("system", "user"), {"result": "recorded"})
+            self.assertEqual(adapter.chat_json("system", "user"), {"result": "recorded"})
+            self.assertEqual(fake.calls, 2)
+            records = [read(p) for p in Path(temp).glob("*/attempt-*.json")]
+            self.assertEqual(sorted(r["status"] for r in records), ["failed", "success"])
+
+    def test_ai_review_rejects_missing_or_invalid_grades(self):
+        from evaluation.ai_review import validate_labels
+        for value in ({"labels": []}, {"labels": [{"candidate_id": "c", "grade": True, "reason": "x"}]},
+                      {"labels": [{"candidate_id": "c", "grade": 3, "reason": "x"}]}):
+            with self.assertRaises(ValueError):
+                validate_labels(value, {"c"})
+
+    def test_retrieval_failure_is_not_dropped(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            packet_hash = digest({})
+            write_new(root / "run/audit.json", {"queries": {"q": {"mapping": {"c1": "a"}, "packet_hash": packet_hash}}})
+            write_new(root / "run/queries.json", [{"query_id": "q", "project_id": "p"}])
+            write_new(root / "run/manifest.json", {"query_hash": digest(read(root / "run/queries.json"))})
+            write_new(root / "run/packets/q.json", {})
+            write_new(root / "run/runs/q.json", {"graph": [], "vector": ["a"], "graph_error": "ConnectionError"})
+            write_new(root / "labels/q.json", {"packet_hash": packet_hash,
+                "labels": [{"candidate_id": "c1", "grade": 2}], "human_reviewed": False})
+            result = score(root / "run", root / "labels", root / "result.json")
+            self.assertEqual(result["queries"], 1)
+            self.assertEqual(result["failed_graph_queries"], ["q"])
+            self.assertEqual(result["summary"]["graph"]["precision@10"], 0)
+            self.assertEqual(result["summary"]["vector"]["precision@10"], .1)
+
     def test_project_groups_and_order(self):
         queries, sessions = build_cases()
         self.assertEqual(len(queries), 72)

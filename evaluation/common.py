@@ -1,5 +1,6 @@
 import hashlib
 import json
+import time
 from pathlib import Path
 
 
@@ -16,6 +17,30 @@ def write_new(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as handle:
         json.dump(value, handle, ensure_ascii=False, indent=2)
+
+
+def attempted_json(llm, system, user, directory, validate):
+    """At most three explicit attempts, each preserved; never rerun a valid result."""
+    directory = Path(directory)
+    for attempt in range(1, 4):
+        path = directory / f"attempt-{attempt}.json"
+        if path.exists():
+            record = read(path)
+        else:
+            started = time.perf_counter()
+            try:
+                value = llm.chat_json(system, user)
+                validate(value)
+                record = {"attempt": attempt, "seconds": time.perf_counter() - started,
+                    "status": "success", "result": value}
+            except Exception as exc:
+                record = {"attempt": attempt, "seconds": time.perf_counter() - started,
+                    "status": "failed", "error_type": type(exc).__name__}
+            write_new(path, record)
+        if record["status"] == "success":
+            validate(record["result"])
+            return record["result"]
+    raise RuntimeError("Three recorded attempts failed")
 
 
 def user_llm(user_id):

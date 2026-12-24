@@ -115,3 +115,33 @@ TG 的 `output/tg-cache-pilot-v1/`、`v2/` 均在首轮种子解析时发生 `AP
 评测契约测试 8 项通过。最终实现对 TG 未完成运行增加 `failure.json` 标记；原先两个失败目录发生在增加此标记之前，因此以容器退出码和日志为证，不事后改写它们。
 
 接下来若要形成简历可引用结果：完整运行冻结测试查询及其标签复核；完整执行 TG 12+24 样本，报告同项目与迁移项目分层、失败情况和分母。若坚持“全题库 Recall@K”，仍须补完整相关题判断，不能把当前 pooled recall 改名。
+
+## 正式运行补充（协议 v2）
+
+冻结口径见 `evaluation/PROTOCOL.md`。开发样本已逐条做 AI 工程复核，修订 4/50 个等级，保存至 `output/development-review-v2/`；不伪装成人类金标。正式标签先盲标、再独立盲态 AI 复核，分歧仲裁。复核仍是同配置模型，报告注明相关偏差；初标分数与复核分数均保留。未复核标签不获得人工/AI复核状态。
+
+耗时入口：
+
+```text
+python -m evaluation.latency prepare --out /results/latency-inputs-v1
+python -m evaluation.latency run --inputs /results/latency-inputs-v1 --out /results/latency-run-v1 --user-id 2
+python -m evaluation.latency analyse --run /results/latency-run-v1 --out /results/latency-analysis-v2.json
+```
+
+该测量只用既有会话 1、3 的虚拟简历练习问答；exact history boundary 重建后剔除未来对话。6 组输入×3 次配对，串并行顺序交替，加1预热；请求 timeout90秒、两层自动重试均关闭。测量中不启动其他本项目模型任务。记录原始成功、失败、输出与 Token；配对失败不重跑挑结果。`analyse` 只从原始结果重新计算统计，分组 bootstrap 保留每组有效配对数量，与总体配对均值比估计量一致；先前 summary 保留。
+
+正式流程（先等待已启动的计时容器正常结束，再按序运行；耗时阶段尚未开始时请先启动上面的测量）：
+
+```powershell
+.\evaluation\formal-suite.ps1 -LatencyContainer offerbuddy-eval-latency-v1
+```
+
+此脚本执行 `retrieval-test → annotate-test → review-test → score-test → tg-full → tg-review → report`。它们也可通过 `run-local.ps1 -Task 对应任务` 单独运行。任务有依赖，不能跳过前项成功条件；已生成正式 score/report 再运行会拒绝覆盖。
+
+正式检索与 TG 使用 `RecordedModel`，按 provider/model/完整提示词散列记录每次尝试，单步骤最多三次显式尝试并保留失败。续跑重放已成功步骤，不把重试当新样本；这个适配器**不用于耗时测量**。独立评测增强只限 `evaluation/`，不改应用 LLM 客户端。检索结果逐查询留档；TG 每会话独立临时图，成功历史会话才提交到历史快照，测试间不学习。
+
+`scoring.py` 在完整48查询、候选包散列、标签一一对应检查后计分。图失败或规则兜底在整体指标中按空结果处理，并列出失败ID；报告另给成功部分条件指标，避免用成功样本掩盖整体失败。没有相关题的查询，pooled Recall/nDCG为null，并报告各指标有定义的查询数。项目级配对bootstrap区间采用固定随机种子。
+
+`tg_review.py` 审核原始历史采用事件的触发证据与问题核心约束是否相符，原始计数与 AI 支持计数并列；模型判断不能称为人工复核。排除cache开发接触家族的结果另列。
+
+正式报告写入 `output/formal-report-v1/{REPORT.md,RESUME.md,results.json}`，报告生成前检查18配对、48查询、12+24会话与复核结果是否齐全。未满足这些条件不能将目标标记完成或用预跑数字替代。

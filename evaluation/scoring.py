@@ -1,6 +1,7 @@
 """Fail closed on incomplete labels; pooled recall is never full-corpus recall."""
 import argparse
 import math
+import random
 from pathlib import Path
 from statistics import mean
 
@@ -26,7 +27,9 @@ def score(run, labels, out):
     manifest = read(run / "manifest.json")
     if digest(list(queries.values())) != manifest["query_hash"]:
         raise ValueError("Frozen query set changed")
-    per_query, reviews = [], []
+    if set(audit["queries"]) != set(queries):
+        raise ValueError("Audit must cover all frozen queries")
+    per_query, reviews, ai_reviews, failures = [], [], [], []
     for qid, entry in audit["queries"].items():
         annotation = read(labels / f"{qid}.json")
         packet = read(run / "packets" / f"{qid}.json")
@@ -44,18 +47,18 @@ def score(run, labels, out):
             if not annotation.get("reviewer") or not annotation.get("review_notes"):
                 raise ValueError("Human review requires reviewer and notes")
         reviews.append(annotation.get("human_reviewed") is True)
+        ai_reviews.append(annotation.get("ai_reviewed") is True)
         grades = {entry["mapping"][r["candidate_id"]]: r["grade"] for r in rows}
         result = read(run / "runs" / f"{qid}.json")
-        if result.get("graph_error"):
-            raise ValueError(f"Retrieval failed: {qid}; retain failure and report separately")
-        if any(project.get("rerank_status") == "rules_fallback" for project in result.get("graph_diagnostics", [])):
-            raise ValueError(f"Rerank fell back: {qid}; cannot mix with successful LLM-rerank runs")
+        failed = bool(result.get("graph_error") or any(project.get("rerank_status") == "rules_fallback" for project in result.get("graph_diagnostics", [])))
+        if failed:
+            failures.append(qid)
         for method in ("graph", "vector"):
             if len(set(result[method])) != len(result[method]) or any(q not in grades for q in result[method]):
                 raise ValueError("Ranking must contain unique, labelled corpus IDs")
-            row = {"query_id": qid, "project_id": queries[qid]["project_id"], "method": method}
+            row = {"query_id": qid, "project_id": queries[qid]["project_id"], "method": method, "graph_failed": failed}
             for k in (5, 10):
-                row.update(metrics(result[method], grades, k))
+                row.update(metrics([] if failed and method == "graph" else result[method], grades, k))
             per_query.append(row)
     # Average within each project first; three query variants are not three independent projects.
     summary = {}
@@ -69,9 +72,30 @@ def score(run, labels, out):
                 if values:
                     project_values.append(mean(values))
             summary[method][key] = mean(project_values) if project_values else None
-    result = {"status": "human_reviewed_pooled_evaluation" if all(reviews) else "model_assisted_unreviewed_provisional",
+    differences = {}
+    for key in summary["graph"]:
+        pairs = []
+        for project in sorted({q["project_id"] for q in queries.values()}):
+            graph_values = [r[key] for r in per_query if r["project_id"] == project and r["method"] == "graph" and r[key] is not None]
+            vector_values = [r[key] for r in per_query if r["project_id"] == project and r["method"] == "vector" and r[key] is not None]
+            if graph_values and vector_values:
+                pairs.append((mean(graph_values), mean(vector_values)))
+        rng = random.Random(20261224)
+        estimates = []
+        if pairs:
+            for _ in range(10000):
+                sample = rng.choices(pairs, k=len(pairs))
+                estimates.append(mean(a-b for a,b in sample))
+            estimates.sort()
+        a, b = summary["graph"][key], summary["vector"][key]
+        differences[key] = {"absolute_delta": a-b if a is not None and b is not None else None,
+            "relative_change": (a-b)/b if a is not None and b else None,
+            "project_cluster_bootstrap_95_delta": [estimates[int(len(estimates)*.025)], estimates[min(len(estimates)-1,int(len(estimates)*.975))]] if estimates else None}
+    result = {"status": "human_reviewed_pooled_evaluation" if all(reviews) else "ai_reviewed_pooled_evaluation" if all(ai_reviews) else "model_assisted_unreviewed_provisional",
         "queries": len(queries), "projects": len({q["project_id"] for q in queries.values()}),
-        "summary": summary, "per_query": per_query,
+        "summary": summary, "differences": differences, "per_query": per_query,
+        "defined_query_counts": {key: sum(r[key] is not None for r in per_query if r["method"] == "graph") for key in summary["graph"]},
+        "failed_graph_queries": failures, "failures_policy": "graph failures or rerank fallback scored as empty in overall metrics; raw result retained",
         "limits": ["Pooled labels, not exhaustive corpus qrels", "Synthetic projects, not human resume population",
                    "Do not report corpus Recall@K or unqualified resume improvement from these results"]}
     write_new(out, result)
