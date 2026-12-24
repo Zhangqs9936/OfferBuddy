@@ -11,6 +11,39 @@ from evaluation.tg import outcome
 
 
 class EvaluationContracts(unittest.TestCase):
+    def test_source_report_requires_full_confirmation_and_preserves_outputs(self):
+        from evaluation.tg_source_report import report, wilson
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_new(root / "development/manifest.json", {"cases": 2, "scope": "development"})
+            with self.assertRaisesRegex(ValueError, "full confirmation"):
+                report(root / "development", root / "report")
+            self.assertFalse((root / "report").exists())
+            (root / "report").mkdir()
+            with self.assertRaises(FileExistsError):
+                report(root / "development", root / "report")
+        self.assertIsNone(wilson(0, 0))
+        lower, upper = wilson(0, 11)
+        self.assertAlmostEqual(lower, 0)
+        self.assertGreater(upper, .25)
+
+    def test_source_validation_freezes_all_new_answers_and_source_events(self):
+        from evaluation.tg_source_validation import ANSWERS, freeze
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_new(root / "source/history.json", {"nodes": {}})
+            for index in range(1, 25):
+                write_new(root / f"source/events/test-project-{index:02d}.json",
+                    {"session": {"stratum": "same_project" if index%2 else "transfer_project", "answer": "old"}})
+            cases = freeze(root / "source", root / "out")
+            self.assertEqual(len(cases), 24)
+            self.assertEqual([r["answer"] for r in cases], ANSWERS)
+            self.assertEqual(cases, freeze(root / "source", root / "out"))
+            write_new(root / "changed/history.json", {"nodes": {}})
+            # Identity includes source path and immutable source-event hashes.
+            with self.assertRaises(FileNotFoundError):
+                freeze(root / "changed", root / "out")
+
     def test_report_rejects_tg_test_history_contamination(self):
         from evaluation.report import validate_tg
         with tempfile.TemporaryDirectory() as temp:
