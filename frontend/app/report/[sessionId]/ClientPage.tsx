@@ -424,7 +424,8 @@ export default function ReportPage() {
             </Badge>
           </div>
         </div>
-        <div className="flex items-center gap-2 print:hidden">
+        <div className="flex flex-wrap items-center gap-2 print:hidden">
+          <Link href={`/report/${sessionId}/retrieval`} className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 transition hover:bg-blue-100">选题溯源</Link>
           <button
             onClick={() => exportFile("docx")}
             disabled={!!exporting}
