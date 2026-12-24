@@ -159,3 +159,13 @@ python -m evaluation.latency analyse --run /results/latency-run-v1 --out /result
 原始目录：`latency-run-v1`、`latency-analysis-v2.json`、`retrieval-test-v1`、`labels-test-v1`、`ai-reviewed-test-v1`、`score-test-v1.json`、`tg-full-v1`、`tg-reviewed-v1`。协议见 `PROTOCOL.md`，数据/图谱/模型散列见最终 `results.json`。产物含虚拟问答，不含API Key，输出目录不提交到Git。
 
 简历可使用阶段耗时和限定评测范围的nDCG数字；TG保留存储、召回及事件归因的功能描述，本轮没有验证正向历史复用或减少生成成本。后续改进需另设候选与新验证集，不改写本轮结果。
+
+## TG来源补充验证（候选，2026-12-24）
+
+后续按 `TG_SOURCE_PROTOCOL.md` 在独立分支补充历史来源说明和同等匹配时优先已有候选的提示词，保持原引擎、当前链竞争与ID校验。实现只位于评测模块，未修改在线应用。2份旧回答开发检查保留在 `output/tg-source-dev-v1`，不并入正式比例。
+
+24份新增回答在原已接触项目上下文上做AB/BA配对。48事件及48审查完整；原提示词22次追问、1原始历史采用、0来源核验通过；候选20次追问、7原始采用、6来源核验通过（30%）。其中5次也通过质量核验，追加联合诊断为5/20=25%，同项目5/10、迁移0/10。原0/11保留。
+
+候选有1场连续三次APIConnectionError终止，原提示词无失败，未通过冻结的可靠性验收，因此保持候选，不宣称已成为主线。复用比例只用于限定范围的候选实验描述，不能填写成当前产品的无条件成果，也不证明节省生成成本。
+
+复现入口：`./evaluation/run-tg-source.ps1`（目标存在时只重放成功步骤，不覆盖结果）。计数核验：`python -m evaluation.tg_source_report --run /results/tg-source-confirm-v1 --out /results/一个新报告目录`。最新完整报告与可用文案见 `output/tg-source-report-v2/{REPORT.md,RESUME.md,results.json}`，v1保留；输入、调用与审查见 `output/tg-source-confirm-v1`。
