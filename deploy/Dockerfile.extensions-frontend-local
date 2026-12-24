@@ -1,0 +1,10 @@
+# Local-only frontend overlay, using the installed dependencies of the existing builder.
+FROM offerbuddy-local-frontend-check
+WORKDIR /app
+COPY frontend/app ./app
+COPY frontend/components ./components
+COPY frontend/lib ./lib
+ENV BACKEND_PROXY_URL=http://offerbuddy-extension-backend:8001
+RUN npm run typecheck && npm run build
+EXPOSE 3000
+CMD ["npm", "run", "start", "--", "--hostname", "0.0.0.0"]

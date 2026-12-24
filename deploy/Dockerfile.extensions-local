@@ -1,0 +1,12 @@
+# Local-only overlay: preserves the six existing bootstrap fixes in the image.
+# Build from the repository root. Production Dockerfiles remain unchanged.
+FROM offerbuddy-local-backend
+COPY backend/app/main.py /app/app/main.py
+COPY backend/app/models/__init__.py /app/app/models/__init__.py
+COPY backend/app/models/recording_replay.py /app/app/models/recording_replay.py
+COPY backend/app/api/recording_replay.py /app/app/api/recording_replay.py
+COPY backend/app/api/retrieval_provenance.py /app/app/api/retrieval_provenance.py
+COPY backend/app/services/recording_replay.py /app/app/services/recording_replay.py
+COPY backend/app/services/retrieval_provenance.py /app/app/services/retrieval_provenance.py
+COPY backend/app/services/timed_transcription.py /app/app/services/timed_transcription.py
+COPY backend/checks /app/checks
