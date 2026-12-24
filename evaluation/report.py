@@ -96,6 +96,13 @@ def run(root, out):
     pairs = [read(p) for p in (root / "latency-run-v1/pairs").glob("*.json")]
     if timing["planned_pairs"] != 18 or len(pairs) != 19:
         raise ValueError("Timing schedule incomplete")
+    inputs = read(root / "latency-inputs-v1/inputs.json")
+    if digest(inputs) != timing_manifest["inputs_hash"]:
+        raise ValueError("Timing frozen inputs changed")
+    scheduled = {f"r{repeat}-{item['input_id']}": item for repeat in range(1, 4) for item in inputs}
+    scheduled["warmup"] = inputs[0]
+    if {r["pair_id"] for r in pairs} != set(scheduled) or any(r["calls_hash"] != scheduled[r["pair_id"]]["calls_hash"] for r in pairs):
+        raise ValueError("Timing pairs differ from frozen schedule or prompts")
     from evaluation.latency import paired_summary
     actual_timing = paired_summary(pairs)
     for key in ("planned_pairs", "valid_pairs", "failed_pairs", "serial_mean_seconds", "parallel_mean_seconds", "reduction_fraction"):
@@ -110,6 +117,15 @@ def run(root, out):
     ai_review = read(root / "ai-reviewed-test-v1/summary.json")
     if retrieval["queries"] != 48 or ai_review["queries"] != 48:
         raise ValueError("Labels/review incomplete")
+    frozen_test = [q for q in read(root / "prepared-v1/queries.json") if q["split"] == "test"]
+    if queries != frozen_test:
+        raise ValueError("Retrieval inputs differ from frozen prepared test set")
+    reviewed = [read(root / "ai-reviewed-test-v1" / f'{q["query_id"]}.json') for q in queries]
+    candidates = sum(len(r["labels"]) for r in reviewed)
+    disagreements = sum(r["disagreements"] for r in reviewed)
+    changes = sum(r["changes_from_initial"] for r in reviewed)
+    if (ai_review["candidates"], ai_review["disagreements"], ai_review["adjudicated_grade_changes"]) != (candidates, disagreements, changes):
+        raise ValueError("Relevance review summary differs from per-query records")
     tg = read(root / "tg-full-v1/summary.json")
     tg_review = read(root / "tg-reviewed-v1/summary.json")
     tg_events = [read(p) for p in (root / "tg-full-v1/events").glob("*.json")]
@@ -137,11 +153,22 @@ def run(root, out):
                 if rows:
                     values.append(mean(rows))
             conditional[method][key] = mean(values) if values else None
+    project_deltas = []
+    for pid in sorted({q["project_id"] for q in queries}):
+        values = {}
+        for method in ("graph", "vector"):
+            rows = [r["pooled_ndcg@10"] for r in retrieval["per_query"] if r["project_id"] == pid and r["method"] == method and r["pooled_ndcg@10"] is not None]
+            values[method] = mean(rows) if rows else None
+        project_deltas.append({"project_id": pid, **values,
+            "delta": values["graph"]-values["vector"] if all(v is not None for v in values.values()) else None})
+    run_rows = [read(source / "runs" / f'{q["query_id"]}.json') for q in queries]
+    compute_seconds = {method: mean(r[f"{method}_seconds"] for r in run_rows) for method in ("graph", "vector")}
     result = {"environment": {"python": platform.python_version(), "platform": platform.platform(), "machine": platform.machine()},
         "timing": timing, "timing_usage": token_summary(pairs), "timing_model": timing_manifest["model"],
         "stage_usage": stage_usage(root),
         "retrieval": retrieval, "retrieval_initial": initial["summary"],
         "retrieval_conditional_success": conditional, "retrieval_successful_queries": len(successful_qids),
+        "retrieval_project_deltas": project_deltas, "retrieval_mean_seconds": compute_seconds,
         "ai_relevance_review": ai_review, "tg": tg, "tg_review": tg_review,
         "recorded_call_attempts": len(attempts), "recorded_failed_call_attempts": failed_attempts,
         "protocol_hash": digest(Path("evaluation/PROTOCOL.md").read_text(encoding="utf-8")),
@@ -182,6 +209,11 @@ def run(root, out):
         interval = "未定义" if bounds is None else f"[{number(bounds[0], True)}, {number(bounds[1], True)}]"
         lines.append(f"| {key} | {number(av)} | {number(bv)} | {number(d['absolute_delta'], True)} | {pct(d['relative_change'])} | {interval} |")
     lines += ["", "候选池为两路 Top-20 并集加随机题，不是全语料相关题集合。以上 pooled Recall 和 nDCG 不代表全语料 Recall@K。每项目三个查询先平均，避免伪增独立样本量。", "",
+        f"已记录查询均值耗时：GraphRAG {compute_seconds['graph']:.3f}s，向量 {compute_seconds['vector']:.3f}s。仅为本次运行记录，向量不含离线建索引，图路径包含模型调用；不是独立配对性能实验。", "",
+        "| 测试项目 | GraphRAG nDCG@10 | 向量 nDCG@10 | 差值 |", "|---|---:|---:|---:|"]
+    for row in project_deltas:
+        lines.append(f"| {row['project_id']} | {number(row['graph'])} | {number(row['vector'])} | {number(row['delta'], True)} |")
+    lines += ["",
         "## 4. 历史追问实际复用", "",
         "12 历史积累+24 后续测试，每场一主问、预先固定回答；每个测试使用冻结历史副本，当前新链继续竞争。只计已存在且被提供的 TG ID 被原引擎实际 applied 的追问；不能推导减少链生成成本。", "",
         "| 分层 | 会话 | 实际追问 | 原始历史采用 | AI复核支持 | AI复核复用率 | 失败 |",
