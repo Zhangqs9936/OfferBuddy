@@ -2,7 +2,6 @@
 import argparse
 import json
 import platform
-import random
 from pathlib import Path
 from statistics import mean
 
@@ -11,6 +10,56 @@ from evaluation.common import digest, read, write_new
 
 def pct(value):
     return "未定义" if value is None else f"{100*value:.2f}%"
+
+
+def number(value, signed=False):
+    return "未定义" if value is None else format(value, "+.4f" if signed else ".4f")
+
+
+def validate_tg(root, records, reviewed_summary):
+    """Check actual source events and frozen-history membership before reporting."""
+    from evaluation.tg import outcome
+    cases = read(root / "prepared-v1/tg_sessions.json")
+    expected = {r["session_id"]: r for r in cases}
+    if len(records) != len(expected) or {r["session"]["session_id"] for r in records} != set(expected):
+        raise ValueError("TG events must cover the exact frozen session schedule")
+    history = read(root / "tg-full-v1/history.json")
+    raw_summary = read(root / "tg-full-v1/summary.json")
+    if raw_summary["history_hash"] != digest(history):
+        raise ValueError("Frozen TG history changed")
+    ids = set(history["nodes"])
+    reviewed = []
+    for record in records:
+        case = record["session"]
+        if case != expected[case["session_id"]]:
+            raise ValueError("TG session input changed")
+        if case["phase"] == "history":
+            continue
+        if record["status"] == "success":
+            if set(record["existing_ids_before_current_generation"]) != ids:
+                raise ValueError("Test did not start from the frozen history")
+            offered = {n["id"] for material in record["input_state"]["tg_material"] for n in material["nodes"]}
+            actual = outcome(record["event"], ids & offered)
+            if any(record[key] != value for key, value in actual.items()):
+                raise ValueError("Historical adoption differs from actual runtime event")
+        elif record["applied"] or record["historical_reuse"]:
+            raise ValueError("Failed session cannot count as adoption")
+        review = read(root / "tg-reviewed-v1" / f'{case["session_id"]}.json')
+        if review["source_event_hash"] != digest(record) or review["raw_historical_reuse"] != record["historical_reuse"] or review["applied"] != record["applied"]:
+            raise ValueError("TG review differs from source event")
+        reviewed.append(review)
+    for stratum, summary in reviewed_summary["summary"].items():
+        group = [r for r in reviewed if stratum == "all" or r["stratum"] == stratum or
+            stratum == "excluding_development_cache" and r["family"] != "cache"]
+        applied = sum(r["applied"] for r in group)
+        raw = sum(r["raw_historical_reuse"] for r in group)
+        supported = sum(r["raw_historical_reuse"] and r["semantic_supported"] for r in group)
+        actual = {"sessions": len(group), "applied_followups": applied, "raw_historical": raw,
+            "ai_supported_historical": supported, "raw_reuse_rate": raw/applied if applied else None,
+            "ai_supported_reuse_rate": supported/applied if applied else None,
+            "failed_sessions": sum(r["status"] != "success" for r in group)}
+        if actual != summary:
+            raise ValueError("TG review summary differs from raw events")
 
 
 def token_summary(records):
@@ -33,6 +82,11 @@ def run(root, out):
     pairs = [read(p) for p in (root / "latency-run-v1/pairs").glob("*.json")]
     if timing["planned_pairs"] != 18 or len(pairs) != 19:
         raise ValueError("Timing schedule incomplete")
+    from evaluation.latency import paired_summary
+    actual_timing = paired_summary(pairs)
+    for key in ("planned_pairs", "valid_pairs", "failed_pairs", "serial_mean_seconds", "parallel_mean_seconds", "reduction_fraction"):
+        if actual_timing[key] != timing[key]:
+            raise ValueError("Timing analysis differs from raw paired measurements")
     source = root / "retrieval-test-v1"
     retrieval_manifest = read(source / "manifest.json")
     queries = read(source / "queries.json")
@@ -47,6 +101,7 @@ def run(root, out):
     tg_events = [read(p) for p in (root / "tg-full-v1/events").glob("*.json")]
     if len(tg_events) != 36 or sum(r["session"]["phase"] == "history" for r in tg_events) != 12:
         raise ValueError("TG history/evaluation schedule incomplete")
+    validate_tg(root, tg_events, tg_review)
     first_score_out = root / "score-initial-test-v1.json"
     if not first_score_out.exists():
         from evaluation.scoring import score
@@ -56,7 +111,6 @@ def run(root, out):
     attempts = [read(p) for directory in call_roots for p in directory.glob("*/attempt-*.json")]
     failed_attempts = sum(r["status"] != "success" for r in attempts)
     snapshot = read(source / "graph_release.json")
-    ai_by_query = [read(root / "ai-reviewed-test-v1" / f'{q["query_id"]}.json') for q in queries]
     successful_qids = set(queries[i]["query_id"] for i in range(len(queries))) - set(retrieval["failed_graph_queries"])
     conditional = {}
     for method in ("graph", "vector"):
@@ -95,6 +149,11 @@ def run(root, out):
         "| 路径 | 输入 Token | 输出 Token | 失败次数 |", "|---|---:|---:|---:|"]
     for mode, value in result["timing_usage"].items():
         lines.append(f"| {mode} | {value['input_tokens']} | {value['output_tokens']} | {value['failures']} |")
+    lines += ["", "Token 表包含全部非预热尝试，含失败请求已返回的用量；失败调用未返回的用量不可知，不是17组有效配对的等量比较。", "",
+        "| 固定输入 | 有效配对 | 串行均值(s) | 并行均值(s) | 耗时降低 |", "|---|---:|---:|---:|---:|"]
+    for group in timing["per_input"]:
+        reduction = (group["serial_seconds"]-group["parallel_seconds"])/group["serial_seconds"]
+        lines.append(f"| {group['input_id']} | {group['pairs']} | {group['serial_seconds']:.3f} | {group['parallel_seconds']:.3f} | {pct(reduction)} |")
     lines += ["", "## 3. 检索质量", "",
         f"16 测试项目、48 查询；共同 Java 语料 {retrieval_manifest['question_count']} 题；BGE-small-zh-v1.5 int8 对比原 GraphRAG+种子解析+LLM rerank。图路径额外使用图结构与模型，不把差异归因于单独 BFS。",
         f"主状态：{retrieval['status']}；AI 两轮盲标一致率 {pct(ai_review['blind_pass_agreement'])}；分歧 {ai_review['disagreements']}，仲裁后相对初标改动 {ai_review['adjudicated_grade_changes']}。",
@@ -105,7 +164,8 @@ def run(root, out):
         av, bv = retrieval["summary"]["graph"][key], retrieval["summary"]["vector"][key]
         d = retrieval["differences"][key]
         bounds = d["project_cluster_bootstrap_95_delta"]
-        lines.append(f"| {key} | {av:.4f} | {bv:.4f} | {d['absolute_delta']:+.4f} | {pct(d['relative_change'])} | [{bounds[0]:+.4f}, {bounds[1]:+.4f}] |")
+        interval = "未定义" if bounds is None else f"[{number(bounds[0], True)}, {number(bounds[1], True)}]"
+        lines.append(f"| {key} | {number(av)} | {number(bv)} | {number(d['absolute_delta'], True)} | {pct(d['relative_change'])} | {interval} |")
     lines += ["", "候选池为两路 Top-20 并集加随机题，不是全语料相关题集合。以上 pooled Recall 和 nDCG 不代表全语料 Recall@K。每项目三个查询先平均，避免伪增独立样本量。", "",
         "## 4. 历史追问实际复用", "",
         "12 历史积累+24 后续测试，每场一主问、预先固定回答；每个测试使用冻结历史副本，当前新链继续竞争。只计已存在且被提供的 TG ID 被原引擎实际 applied 的追问；不能推导减少链生成成本。", "",
@@ -125,7 +185,7 @@ def run(root, out):
         if speed is not None and speed > 0 else f"完成 18 组串并行配对测试，记录阶段耗时、失败率与 Token；当前模型服务下未观察到平均提速，不宣称性能提升。")
     ndcg = retrieval["summary"]["graph"]["pooled_ndcg@10"]
     vec = retrieval["summary"]["vector"]["pooled_ndcg@10"]
-    retrieval_claim = f"构建 16 个虚拟项目、48 条查询的检索评测集，基于盲态 AI 双轮标注与分歧仲裁，对比 GraphRAG 与中文 BGE 向量基线，候选池 nDCG@10 为 {ndcg:.3f}/{vec:.3f}；保留额外模型成本与相关性标注限制。"
+    retrieval_claim = f"构建 16 个虚拟项目、48 条查询的检索评测集，基于盲态 AI 双轮标注与分歧仲裁，对比 GraphRAG 与中文 BGE 向量基线，候选池 nDCG@10 为 {number(ndcg)}/{number(vec)}；保留额外模型成本与相关性标注限制。"
     value = tg_review["summary"]["all"]
     tg_claim = f"基于 12 场历史积累和 24 场单主问受控模拟测试，记录跨会话 TG 实际采用事件；{value['applied_followups']} 次实际追问中，{value['ai_supported_historical']} 次历史采用获 AI 语义复核支持（{pct(value['ai_supported_reuse_rate'])}），分开报告同项目与迁移项目结果。"
     (out / "RESUME.md").write_text("# 可复核的简历表述\n\n" + "\n\n".join("- " + t for t in (latency_claim, retrieval_claim, tg_claim)) +

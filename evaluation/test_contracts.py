@@ -11,6 +11,20 @@ from evaluation.tg import outcome
 
 
 class EvaluationContracts(unittest.TestCase):
+    def test_report_rejects_tg_test_history_contamination(self):
+        from evaluation.report import validate_tg
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            case = {"session_id": "test-1", "phase": "evaluation"}
+            history = {"nodes": {"old": {}}}
+            write_new(root / "prepared-v1/tg_sessions.json", [case])
+            write_new(root / "tg-full-v1/history.json", history)
+            write_new(root / "tg-full-v1/summary.json", {"history_hash": digest(history)})
+            record = {"session": case, "status": "success",
+                "existing_ids_before_current_generation": ["old", "earlier-test-node"]}
+            with self.assertRaisesRegex(ValueError, "frozen history"):
+                validate_tg(root, [record], {"summary": {}})
+
     def test_latency_pairs_exclude_failed_and_warmup(self):
         from evaluation.latency import paired_summary
         good = {"pair_id": "good", "input_id": "a", "modes": {"serial": {"status": "success", "seconds": 10},
