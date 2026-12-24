@@ -25,6 +25,7 @@ from app.api import (
     interview_ws,
     meta,
     minutes,
+    recording_replay,
     retrieval_provenance,
     observability,
     resume,
@@ -145,6 +146,7 @@ app.include_router(voice.router)
 app.include_router(settings_api.router)
 app.include_router(meta.router)
 app.include_router(minutes.router)
+app.include_router(recording_replay.router)
 app.include_router(retrieval_provenance.router)
 app.include_router(admin.router)
 app.include_router(observability.router)

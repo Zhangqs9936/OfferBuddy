@@ -11,6 +11,7 @@ from app.models.interview import (
 )
 from app.models.llm_usage import LLMUsage, UserLlmSetting
 from app.models.minutes import InterviewRecording, UserMinutesSetting
+from app.models.recording_replay import RecordingReplay
 from app.models.resume import Resume, ResumeBulletNote
 from app.models.tag_mismatch import TagMismatchReview
 from app.models.user import User
@@ -22,6 +23,7 @@ __all__ = [
     "InterviewSession",
     "InterviewOperation",
     "InterviewRecording",
+    "RecordingReplay",
     "LLMUsage",
     "Question",
     "QuotaGrant",

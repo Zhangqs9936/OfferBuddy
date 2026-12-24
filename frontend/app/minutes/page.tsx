@@ -1223,6 +1223,9 @@ function MinutesStudio() {
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {selected.has_audio ? (
+                      <Link href={`/minutes/${selected.id}/replay`} className={btnCls("secondary", "sm")}>逐题回放</Link>
+                    ) : null}
+                    {selected.has_audio ? (
                       <button
                         type="button"
                         disabled={transcribing}
