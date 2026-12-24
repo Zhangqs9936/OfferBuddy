@@ -132,6 +132,9 @@ def run(root, out):
     if len(tg_events) != 36 or sum(r["session"]["phase"] == "history" for r in tg_events) != 12:
         raise ValueError("TG history/evaluation schedule incomplete")
     validate_tg(root, tg_events, tg_review)
+    history_events = [r for r in tg_events if r["session"]["phase"] == "history"]
+    history_status = {"planned": len(history_events), "successful": sum(r["status"] == "success" for r in history_events),
+        "failed": sum(r["status"] != "success" for r in history_events)}
     first_score_out = root / "score-initial-test-v1.json"
     if not first_score_out.exists():
         from evaluation.scoring import score
@@ -169,7 +172,7 @@ def run(root, out):
         "retrieval": retrieval, "retrieval_initial": initial["summary"],
         "retrieval_conditional_success": conditional, "retrieval_successful_queries": len(successful_qids),
         "retrieval_project_deltas": project_deltas, "retrieval_mean_seconds": compute_seconds,
-        "ai_relevance_review": ai_review, "tg": tg, "tg_review": tg_review,
+        "ai_relevance_review": ai_review, "tg": tg, "tg_review": tg_review, "tg_history_status": history_status,
         "recorded_call_attempts": len(attempts), "recorded_failed_call_attempts": failed_attempts,
         "protocol_hash": digest(Path("evaluation/PROTOCOL.md").read_text(encoding="utf-8")),
         "data_manifest": read(root / "prepared-v1/manifest.json"), "graph_release_hash": digest(snapshot),
@@ -208,7 +211,9 @@ def run(root, out):
         bounds = d["project_cluster_bootstrap_95_delta"]
         interval = "未定义" if bounds is None else f"[{number(bounds[0], True)}, {number(bounds[1], True)}]"
         lines.append(f"| {key} | {number(av)} | {number(bv)} | {number(d['absolute_delta'], True)} | {pct(d['relative_change'])} | {interval} |")
-    lines += ["", "候选池为两路 Top-20 并集加随机题，不是全语料相关题集合。以上 pooled Recall 和 nDCG 不代表全语料 Recall@K。每项目三个查询先平均，避免伪增独立样本量。", "",
+    lines += ["", "Precision/Recall 仅将 grade=2 视为直接相关；nDCG 使用 2^grade−1，grade=1 的部分相关题也有增益，不能把 nDCG 当直接相关比例。",
+        f"Recall@10 在 {retrieval['defined_query_counts']['pooled_recall@10']}/48 查询上有定义；没有 grade=2 候选时为 null，按有定义查询在项目内求均值。nDCG@10 在 {retrieval['defined_query_counts']['pooled_ndcg@10']}/48 查询上有定义。",
+        "候选池为两路 Top-20 并集加随机题，不是全语料相关题集合。以上 pooled Recall 和 nDCG 不代表全语料 Recall@K。每项目三个查询先平均，避免伪增独立样本量。", "",
         f"已记录查询均值耗时：GraphRAG {compute_seconds['graph']:.3f}s，向量 {compute_seconds['vector']:.3f}s。仅为本次运行记录，向量不含离线建索引，图路径包含模型调用；不是独立配对性能实验。", "",
         "| 测试项目 | GraphRAG nDCG@10 | 向量 nDCG@10 | 差值 |", "|---|---:|---:|---:|"]
     for row in project_deltas:
@@ -216,6 +221,7 @@ def run(root, out):
     lines += ["",
         "## 4. 历史追问实际复用", "",
         "12 历史积累+24 后续测试，每场一主问、预先固定回答；每个测试使用冻结历史副本，当前新链继续竞争。只计已存在且被提供的 TG ID 被原引擎实际 applied 的追问；不能推导减少链生成成本。", "",
+        f"历史积累会话：计划 {history_status['planned']}，成功 {history_status['successful']}，失败 {history_status['failed']}。冻结历史仅包含成功会话提交的节点。", "",
         "| 分层 | 会话 | 实际追问 | 原始历史采用 | AI复核支持 | AI复核复用率 | 失败 |",
         "|---|---:|---:|---:|---:|---:|---:|"]
     for name, value in tg_review["summary"].items():
