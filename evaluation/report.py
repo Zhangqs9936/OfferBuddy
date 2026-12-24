@@ -73,6 +73,20 @@ def token_summary(records):
     return result
 
 
+def stage_usage(root):
+    directories = {"latency_including_warmup": "latency-run-v1", "retrieval": "retrieval-test-v1",
+        "initial_labels": "labels-test-v1", "blind_review_and_adjudication": "ai-reviewed-test-v1",
+        "tg": "tg-full-v1", "tg_review": "tg-reviewed-v1"}
+    result = {}
+    for stage, directory in directories.items():
+        paths = sorted((root / directory).glob("usage*.json"))
+        rows = [r for p in paths for r in read(p)]
+        result[stage] = {"recorded_calls": len(rows), "input_tokens": sum(r["input_tokens"] for r in rows),
+            "output_tokens": sum(r["output_tokens"] for r in rows), "price_status": "unknown_custom_provider",
+            "usage_files": [str(p.relative_to(root)) for p in paths]}
+    return result
+
+
 def run(root, out):
     root, out = Path(root), Path(out)
     if out.exists():
@@ -125,6 +139,7 @@ def run(root, out):
             conditional[method][key] = mean(values) if values else None
     result = {"environment": {"python": platform.python_version(), "platform": platform.platform(), "machine": platform.machine()},
         "timing": timing, "timing_usage": token_summary(pairs), "timing_model": timing_manifest["model"],
+        "stage_usage": stage_usage(root),
         "retrieval": retrieval, "retrieval_initial": initial["summary"],
         "retrieval_conditional_success": conditional, "retrieval_successful_queries": len(successful_qids),
         "ai_relevance_review": ai_review, "tg": tg, "tg_review": tg_review,
@@ -176,7 +191,11 @@ def run(root, out):
     lines += ["", "cache 家族先前已做开发预跑，因此另列 excluding_development_cache。来源语义复核仍使用同一配置模型，可能存在相关偏差；原始计数与复核计数均保留。", "",
         "## 5. 失败与复现", "",
         f"检索/TG 记录的调用尝试 {len(attempts)} 次，其中失败 {failed_attempts} 次。每个失败与显式补测记录在 calls/attempt-*.json；成功步骤不会在续跑时重新选择。计时阶段不重跑失败配对。标注与仲裁的尝试另外保存在各自目录。",
-        "复现命令见 evaluation/README.md 与 formal-suite.ps1。模型、数据、图谱和输入散列见 results.json。不要用临时输出覆盖先前结果；主应用未改。", ""]
+        "复现命令见 evaluation/README.md 与 formal-suite.ps1。模型、数据、图谱和输入散列见 results.json。不要用临时输出覆盖先前结果；主应用未改。", "",
+        "| 阶段 | 已返回用量调用 | 输入 Token | 输出 Token |", "|---|---:|---:|---:|"]
+    for stage, usage in result["stage_usage"].items():
+        lines.append(f"| {stage} | {usage['recorded_calls']} | {usage['input_tokens']} | {usage['output_tokens']} |")
+    lines += ["", "此表计入预热与有用量的失败尝试，未包含更早开发预跑；服务商未返回用量的失败调用无法计入。自定义服务商价格未知，返回 cost_yuan=0 不代表免费。", ""]
     out.mkdir(parents=True, exist_ok=True)
     (out / "REPORT.md").write_text("\n".join(lines), encoding="utf-8")
     # Scope is part of each resume claim, never relegated to an invisible footnote.
